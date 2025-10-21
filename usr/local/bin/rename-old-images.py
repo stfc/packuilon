@@ -111,7 +111,8 @@ if testPassed:
     existing_visibility = "private"
 
     previous_image = None
-    if next_image.name in all_image_names:
+    # Fixed: Check if current_image_name exists, not next_image.name
+    if current_image_name in all_image_names:
         previous_image = conn.image.find_image(current_image_name, ignore_missing=False)
         existing_visibility = previous_image.visibility
     print(existing_visibility)
@@ -133,36 +134,53 @@ if testPassed:
             print("Existing Member = " + existing_member_string)
             new_member = conn.image.add_member(next_image, member_id=existing_member_string)
             conn.image.update_member(new_member, next_image, status="accepted")
-    print("Current image: " + previous_image.name)
-    print("Next image: " + next_image.name)
+    
+    # Rename current image to warehoused
     if previous_image:
+        print("Current image: " + previous_image.name)
+        print("Next image: " + next_image.name)
         conn.image.deactivate_image(previous_image)
         print("Rename " + previous_image.name + " to " + "warehoused-" + previous_image.name + "-" + DATE)
         conn.image.update_image(previous_image.id, name="warehoused-" + previous_image.name + "-" + DATE, is_hidden=True)
-        print("Rename " + next_image.name + " to " + current_image_name)
-        conn.image.update_image(next_image.id, name=current_image_name)
+    
+    # Rename new image to production name
+    print("Rename " + next_image.name + " to " + current_image_name)
+    conn.image.update_image(next_image.id, name=current_image_name)
 
     # print(images)
 
     # print(members)
 
-    for image_name in all_image_names:
-        if current_image_name.lower() in image_name.lower():
-            print("sed -i 's/" + previous_image.id + "/" + next_image.id + "/g' /etc/packer-utils/build/*.json")
-            cl("sed -i 's/" + previous_image.id + "/" + next_image.id + "/g' /etc/packer-utils/build/*.json")
-            print("sed -i 's/" + previous_image.id + "/" + next_image.id + "/g' /etc/packer-utils/source-images.json")
-            cl("sed -i 's/" + previous_image.id + "/" + next_image.id + "/g' /etc/packer-utils/source-images.json")
+    # Update config files with new image ID
+    if previous_image:
+        for image_name in all_image_names:
+            if current_image_name.lower() in image_name.lower():
+                print("sed -i 's/" + previous_image.id + "/" + next_image.id + "/g' /etc/packer-utils/build/*.json")
+                cl("sed -i 's/" + previous_image.id + "/" + next_image.id + "/g' /etc/packer-utils/build/*.json")
+                print("sed -i 's/" + previous_image.id + "/" + next_image.id + "/g' /etc/packer-utils/source-images.json")
+                cl("sed -i 's/" + previous_image.id + "/" + next_image.id + "/g' /etc/packer-utils/source-images.json")
 
     with open(mailfilepath, "w") as mailfile:
         mailfile.write(
-            "Build of " + image_name + " succeeded on " + DATE + ". New image ID is \`" + next_image.id + "\`")
-    body="Build of " + image_name + " succeeded on " + DATE + ". New image ID is \`" + next_image.id + "\`"
+            "Build of " + current_image_name + " succeeded on " + DATE + ". New image ID is \`" + next_image.id + "\`")
+    body="Build of " + current_image_name + " succeeded on " + DATE + ". New image ID is \`" + next_image.id + "\`"
 #    SendMail(current_image_name + " - Build Succeeded", mailfilepath, success_address)
 
+    # Send JSON message to Slack webhook
     slackheaders = {'Content-Type': 'application/json'}
-    slackdata = {
-        'text': "Build of " + current_image_name + " succeeded on " + DATE + ". New image ID is \`" + next_image.id + "\`"}
-    slackdebug = requests.post(slackhook, headers=slackheaders, data=json.dumps(slackdata))
+    slack_message = {
+        'text': f"✅ Image promotion successful!",
+        'attachments': [{
+            'color': 'good',
+            'fields': [
+                {'title': 'Image Name', 'value': current_image_name, 'short': True},
+                {'title': 'New Image ID', 'value': next_image.id, 'short': True},
+                {'title': 'Previous Image ID', 'value': previous_image.id if previous_image else 'N/A', 'short': True},
+                {'title': 'Timestamp', 'value': DATE, 'short': True}
+            ]
+        }]
+    }
+    slackdebug = requests.post(slackhook, headers=slackheaders, data=json.dumps(slack_message))
     print(slackdebug)
 
 
@@ -171,6 +189,21 @@ else:
         mailfile.write(f"Build of {next_image_name} failed on {DATE} due to rally test failing")
     body=f"Build of {next_image_name} failed on {DATE} due to rally test failing"
 #    SendMail("Build Failed", body, failure_address)
-    visibility = " --private "
-
-    conn.image.update_image(next_image.id, visibility=visibility, name="Broken-" + current_image_name + DATE)
+    
+    # Also send failure to Slack
+    slackheaders = {'Content-Type': 'application/json'}
+    slack_message = {
+        'text': f"❌ Build Failed",
+        'attachments': [{
+            'color': 'danger',
+            'fields': [
+                {'title': 'Image Name', 'value': next_image_name, 'short': True},
+                {'title': 'Reason', 'value': 'Rally test failed', 'short': True},
+                {'title': 'Timestamp', 'value': DATE, 'short': True}
+            ]
+        }]
+    }
+    requests.post(slackhook, headers=slackheaders, data=json.dumps(slack_message))
+    
+    visibility = "private"  # Fixed: was " --private " which is wrong for the API
+    conn.image.update_image(next_image.id, visibility=visibility, name="Broken-" + current_image_name + "-" + DATE)
